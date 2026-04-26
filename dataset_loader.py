@@ -3,14 +3,14 @@ dataset_loader.py
 
 This module implements the DatasetLoader class, which is responsible for downloading,
 loading, preprocessing, tokenizing, and splitting the ABC music dataset (`tglcourse/abc_tunes`).
+Uses ChatMusician's tokenizer and instruction-following chat format.
 """
 
 import os
 import numpy as np
 from typing import Tuple, Dict, Any
 from datasets import load_dataset, DatasetDict
-from transformers import PreTrainedTokenizerFast
-from tokenizers import ByteLevelBPETokenizer
+from transformers import AutoTokenizer
 from datasets import Dataset, DatasetDict, load_dataset
 import torch
 import random
@@ -86,20 +86,15 @@ class DatasetLoader:
         return DatasetDict({"train": train_split, "validation": val_split, "test": test_split})
 
     def preprocess_data(self) -> Dict[str, Any]:
-        """Preprocess the dataset by cleaning, formatting, and tokenizing.
+        """Preprocess the dataset using ChatMusician's tokenizer and instruction format.
 
         Returns:
             dict: Tokenized train, validation, and test datasets.
         """
-        # Initialize tokenizer
-        tokenizer_path = os.path.join(self.tokenizer_path, "tokenizer.json")
-        if os.path.exists(tokenizer_path):
-            print("Loading existing tokenizer...")
-            self.tokenizer = PreTrainedTokenizerFast(tokenizer_file=tokenizer_path)
-        else:
-            print("Training a new tokenizer...")
-            self.tokenizer = self._train_tokenizer()
-            self.tokenizer.save_pretrained(self.tokenizer_path)
+        model_name = self.config["data"].get("model_name", "m-a-p/ChatMusician-Base")
+        print(f"Loading ChatMusician tokenizer from {model_name}...")
+        self.tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=False)
+        self.tokenizer.pad_token = self.tokenizer.eos_token
 
         # Tokenize train, validation, and test splits
         tokenized_data = {}
@@ -113,39 +108,56 @@ class DatasetLoader:
             )
         return tokenized_data
 
-    def _train_tokenizer(self) -> PreTrainedTokenizerFast:
-        """Train a Byte-Level BPE tokenizer for the ABC dataset.
-
-        Returns:
-            PreTrainedTokenizerFast: Trained tokenizer object.
-        """
-        vocab_size = self.config["model"]["vocab_size"]
-        max_sequence_length = self.config["model"]["max_sequence_length"]
-
-        special_tokens = ["<s>", "<pad>", "</s>", "<unk>", "<mask>"]
-        tokenizer = ByteLevelBPETokenizer()
-        tokenizer.train(files=self.dataset["train"]["text"], vocab_size=vocab_size, special_tokens=special_tokens)
-
-        # Wrap with Hugging Face tokenizer API
-        return PreTrainedTokenizerFast(tokenizer=tokenizer, truncation=True, max_length=max_sequence_length)
-
     def _tokenize_function(self, examples: Dict[str, str]) -> Dict[str, Any]:
-        """Apply tokenization to an ABC-format example.
+        """Tokenize ABC-format examples using ChatMusician's instruction chat format.
+
+        Formats each tune as:
+            Human: {instruction} </s> Assistant: {abc_tune} </s>
+
+        Loss is masked (-100) on the prompt portion so the model only learns
+        to generate the ABC notation (the Assistant response).
 
         Args:
-            examples (dict): Example containing a sequence for tokenization.
+            examples (dict): Batch of examples with a "text" field containing ABC tunes.
 
         Returns:
-            dict: Tokenized version of the example.
+            dict: Tokenized batch with input_ids, attention_mask, and labels.
         """
-        max_sequence_length = self.config["data"]["max_sequence_length"]
-        tokenized_output = self.tokenizer(
-            examples["text"],
+        max_seq_len = self.config["data"]["max_sequence_length"]
+        instruction = "Using ABC notation, generate a complete musical score."
+        prompt_template = f"Human: {instruction} </s> Assistant: "
+
+        # Tokenize the fixed prompt once to get its length
+        prompt_ids = self.tokenizer(
+            prompt_template,
+            add_special_tokens=True,
+            return_tensors=None
+        )["input_ids"]
+        prompt_len = len(prompt_ids)
+
+        full_texts = [
+            prompt_template + abc_text + " </s>"
+            for abc_text in examples["text"]
+        ]
+
+        tokenized = self.tokenizer(
+            full_texts,
             padding="max_length",
             truncation=True,
-            max_length=max_sequence_length
+            max_length=max_seq_len,
+            return_tensors=None
         )
-        return tokenized_output
+
+        # Mask prompt tokens in labels so loss is only on the ABC output
+        labels = []
+        for input_ids in tokenized["input_ids"]:
+            label = [-100] * prompt_len + list(input_ids[prompt_len:])
+            label = label[:max_seq_len]
+            label += [-100] * (max_seq_len - len(label))
+            labels.append(label)
+
+        tokenized["labels"] = labels
+        return tokenized
 
     def export_to_tokenized_format(self, save_dir: str) -> None:
         """Export the tokenized dataset to a serialized disk format.

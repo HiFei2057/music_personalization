@@ -14,22 +14,27 @@ training:
 
 model:
   type: transformer_decoder
-  num_layers: 12         # Range provided: 12-16
-  hidden_size: 768       # Range provided: 768-1024
-  num_heads: 12
-  max_sequence_length: 1024  # Sequence length cap: 1024-2048
-  vocab_size: 8192       # Vocabulary size: 8192-16384
+  num_layers: 32         # LLaMA2-7B architecture
+  hidden_size: 4096      # LLaMA2-7B architecture
+  num_heads: 32          # LLaMA2-7B architecture
+  max_sequence_length: 2048  # ChatMusician trained max sequence length
+  vocab_size: 32000      # LLaMA2 vocabulary size
   adapter:
     activation: gelu
     rank: 16             # Range provided: 8, 16, 32
     alpha: 16            # Scaling factor for LoRA parameters
+    target_modules:      # LLaMA2 attention projection layers
+      - q_proj
+      - v_proj
 
 data:
+  model_name: "m-a-p/ChatMusician-Base"  # ChatMusician base model on HuggingFace
+  base_model_path: "./model_checkpoints"
   dataset_name: "tglcourse/abc_tunes"  # Public dataset repository
   train_split: 0.85
   validation_split: 0.075
   test_split: 0.075
-  max_sequence_length: 1024           # Caps sequence length
+  max_sequence_length: 2048           # Caps sequence length
 
 edge_routing:
   top_k_candidates: 3
@@ -40,6 +45,9 @@ edge_routing:
   resource_constraints:
     max_adapter_size: 8  # Measured in MB
     max_inference_time: 30  # Time in milliseconds
+  ann_params:
+    index_type: Flat
+    cluster_probes: 10
 
 evaluation:
   metrics:

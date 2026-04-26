@@ -35,11 +35,13 @@ class Trainer:
         self.test_data = data['test']
         self.config = config
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self.model.to(self.device)
+        # device_map="auto" handles placement; only move manually when not using it
+        if not torch.cuda.is_available():
+            self.model.model.to(self.device)
 
-        # Optimizer Configuration
+        # Optimizer Configuration (filter to trainable params only for PEFT compatibility)
         self.optimizer = AdamW(
-            self.model.model.parameters(),
+            filter(lambda p: p.requires_grad, self.model.model.parameters()),
             lr=self.config["training"]["learning_rate"],
             betas=(self.config["training"]["optimizer"]["beta1"], self.config["training"]["optimizer"]["beta2"]),
             weight_decay=self.config["training"]["optimizer"]["weight_decay"]
@@ -99,8 +101,9 @@ class Trainer:
 
         # Pad sequences to the maximum length in the batch
         max_length = max([len(seq) for seq in inputs])
+        pad_id = self.model.tokenizer.pad_token_id if self.model.tokenizer.pad_token_id is not None else self.model.tokenizer.eos_token_id
         inputs_padded = [
-            seq + [self.model.tokenizer.pad_token_id] * (max_length - len(seq))
+            seq + [pad_id] * (max_length - len(seq))
             for seq in inputs
         ]
         labels_padded = [
@@ -202,16 +205,15 @@ class Trainer:
             adapter_params = {
                 "rank": self.config["model"]["adapter"]["rank"],
                 "alpha": self.config["model"]["adapter"]["alpha"],
-                "target_modules": ["Wq", "Wv"],  # Adaptable components
-                "activation": self.config["model"]["adapter"]["activation"]
+                "target_modules": self.config["model"]["adapter"].get("target_modules", ["q_proj", "v_proj"]),
             }
             self.model.add_lora_adapter(adapter_params)
 
             print(f"Training cluster {cluster_idx} adapter...")
             self._train_model_with_adapter(cluster_dataloader, cluster_idx)
 
-            # Save trained adapter
-            adapter_save_path = os.path.join(self.adapter_checkpoint_dir, f"adapter_cluster_{cluster_idx}.pth")
+            # Save trained adapter (PEFT saves to a directory)
+            adapter_save_path = os.path.join(self.adapter_checkpoint_dir, f"adapter_cluster_{cluster_idx}")
             self.model.save_adapter(adapter_save_path)
 
     def _train_model_with_adapter(self, dataloader: DataLoader, cluster_idx: int) -> None:
@@ -226,8 +228,13 @@ class Trainer:
             None
         """
         self.model.model.train()
-        optimizer = AdamW(self.model.lora_adapters.values(), lr=self.config["training"]["learning_rate"])
-        scheduler = get_cosine_schedule_with_warmup(optimizer, num_training_steps=len(dataloader) * self.config["training"]["max_epochs"], num_warmup_steps=int(len(dataloader) * 0.1))
+        trainable_params = list(filter(lambda p: p.requires_grad, self.model.model.parameters()))
+        optimizer = AdamW(trainable_params, lr=self.config["training"]["learning_rate"])
+        scheduler = get_cosine_schedule_with_warmup(
+            optimizer,
+            num_training_steps=len(dataloader) * self.config["training"]["max_epochs"],
+            num_warmup_steps=int(len(dataloader) * 0.1)
+        )
 
         for epoch in range(self.config["training"]["max_epochs"]):
             epoch_loss = 0
@@ -236,9 +243,8 @@ class Trainer:
                 loss = outputs.loss
                 epoch_loss += loss.item()
 
-                # Backward pass for LoRA parameters only
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(self.model.lora_adapters.values(), self.gradient_clipping)
+                torch.nn.utils.clip_grad_norm_(trainable_params, self.gradient_clipping)
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad()
@@ -276,7 +282,9 @@ class Trainer:
         Returns:
             None
         """
-        checkpoint_dir = self.model_path if model_type == "global" else self.adapter_checkpoint_dir
-        checkpoint_path = os.path.join(checkpoint_dir, f"{model_type}_epoch_{epoch}.pth")
-        torch.save(self.model.model.state_dict(), checkpoint_path)
+        base_model_path = self.config["data"].get("base_model_path", "./model_checkpoints")
+        checkpoint_dir = base_model_path if model_type == "global" else self.adapter_checkpoint_dir
+        checkpoint_path = os.path.join(checkpoint_dir, f"{model_type}_epoch_{epoch}")
+        os.makedirs(checkpoint_path, exist_ok=True)
+        self.model.model.save_pretrained(checkpoint_path)
         print(f"Checkpoint saved: {checkpoint_path}")
