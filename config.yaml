@@ -1,0 +1,59 @@
+## config.yaml
+training:
+  learning_rate: 0.0001  # Range included in the paper: 1e-4 to 3e-4
+  batch_size: 32         # Effective batch size with gradient accumulation
+  max_epochs: 20         # Early stopping at ~6-14 epochs based on validation loss/perplexity
+  gradient_clipping: 1.0
+  gradient_accumulation_steps: 4
+  precision: bfloat16    # Mixed precision training
+  optimizer:
+    type: adamw
+    beta1: 0.9
+    beta2: 0.95
+    weight_decay: 0.01
+
+model:
+  type: transformer_decoder
+  num_layers: 12         # Range provided: 12-16
+  hidden_size: 768       # Range provided: 768-1024
+  num_heads: 12
+  max_sequence_length: 1024  # Sequence length cap: 1024-2048
+  vocab_size: 8192       # Vocabulary size: 8192-16384
+  adapter:
+    activation: gelu
+    rank: 16             # Range provided: 8, 16, 32
+    alpha: 16            # Scaling factor for LoRA parameters
+
+data:
+  dataset_name: "tglcourse/abc_tunes"  # Public dataset repository
+  train_split: 0.85
+  validation_split: 0.075
+  test_split: 0.075
+  max_sequence_length: 1024           # Caps sequence length
+
+edge_routing:
+  top_k_candidates: 3
+  sim_weights:
+    preference_similarity: 0.5
+    footprint_similarity: 0.3
+    tag_similarity: 0.2
+  resource_constraints:
+    max_adapter_size: 8  # Measured in MB
+    max_inference_time: 30  # Time in milliseconds
+
+evaluation:
+  metrics:
+    perplexity: true
+    validity: true
+    key_meter_alignment: true
+    self_bleu: true
+    distinct_n: 2
+    diversity_repetition: true
+  simulated_users:
+    num_clusters: 32
+    preference_drift: 0.2  # Fraction representing variability from original cluster
+  
+deployment:
+  device_hardware: mid_range_phone
+  max_ram: 4GB
+  quantization: INT8
